@@ -116,6 +116,32 @@ def make_env_and_datasets(env_name, frame_stack=None, action_clip_eps=1e-5):
         eval_env = d4rl_utils.make_env(env_name)
         dataset = d4rl_utils.get_dataset(env, env_name)
         train_dataset, val_dataset = dataset, None
+    elif 'halfcheetah' in env_name or 'hopper' in env_name or 'walker2d' in env_name:
+        # D4RL MuJoCo locomotion.
+        from envs import d4rl_utils
+
+        env = d4rl_utils.make_env(env_name)
+        eval_env = d4rl_utils.make_env(env_name)
+        dataset = d4rl_utils.get_dataset(env, env_name)
+        train_dataset, val_dataset = dataset, None
+    elif 'binary' in env_name and (
+        'pen' in env_name or 'door' in env_name or 'hammer' in env_name or 'relocate' in env_name
+    ):
+        # Binary Adroit datasets from the RLPD/AWAC setup.
+        try:
+            import mj_envs  # noqa: F401
+        except ImportError as error:
+            raise ImportError(
+                'Binary Adroit environments require `mj_envs` to be installed. '
+                'You can reuse your RLPD setup or `pip install -e` an mj_envs checkout.'
+            ) from error
+
+        from envs import binary_datasets, d4rl_utils
+
+        env = d4rl_utils.make_env(env_name)
+        eval_env = d4rl_utils.make_env(env_name)
+        dataset = binary_datasets.get_dataset(env_name)
+        train_dataset, val_dataset = dataset, None
     elif 'pen' in env_name or 'hammer' in env_name or 'relocate' in env_name or 'door' in env_name:
         # D4RL Adroit.
         import d4rl.hand_manipulation_suite  # noqa

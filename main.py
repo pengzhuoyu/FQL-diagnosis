@@ -15,6 +15,7 @@ from ml_collections import config_flags
 from agents import agents
 from envs.env_utils import make_env_and_datasets
 from utils.datasets import Dataset, ReplayBuffer
+from utils.diagnostics import compute_diagnostic_metrics, format_diagnostic_summary, setup_diag_buffer
 from utils.evaluation import evaluate, flatten
 from utils.flax_utils import restore_agent, save_agent
 from utils.log_utils import CsvLogger, get_exp_name, get_flag_dict, get_wandb_video, setup_wandb
@@ -42,6 +43,13 @@ flags.DEFINE_integer('video_frame_skip', 3, 'Frame skip for videos.')
 flags.DEFINE_float('p_aug', None, 'Probability of applying image augmentation.')
 flags.DEFINE_integer('frame_stack', None, 'Number of frames to stack.')
 flags.DEFINE_integer('balanced_sampling', 0, 'Whether to use balanced sampling for online fine-tuning.')
+flags.DEFINE_integer('diag_interval', 0, 'Interval for running critic diagnostics. Set to 0 to disable.')
+flags.DEFINE_integer('diag_num_samples', 1000, 'Number of offline (s, a) pairs used for diagnostics.')
+flags.DEFINE_integer('diag_n_perturb', 100, 'Number of action perturbations used in sharpness diagnostics.')
+flags.DEFINE_float('diag_sigma', 0.05, 'Action perturbation scale for sharpness diagnostics.')
+flags.DEFINE_integer('diag_rank_interval', 50000, 'Interval for effective-rank diagnostics. Set to 0 to disable.')
+flags.DEFINE_integer('diag_dropout_samples', 10, 'Number of stochastic critic forward passes for mask variance.')
+flags.DEFINE_integer('diag_seed', 42, 'Random seed used to build the fixed diagnostic buffer.')
 
 config_flags.DEFINE_config_file('agent', 'agents/fql.py', lock_config=False)
 
@@ -70,7 +78,8 @@ def main(_):
     np.random.seed(FLAGS.seed)
 
     # Set up datasets.
-    train_dataset = Dataset.create(**train_dataset)
+    offline_train_dataset = Dataset.create(**train_dataset)
+    train_dataset = offline_train_dataset
     if FLAGS.balanced_sampling:
         # Create a separate replay buffer so that we can sample from both the training dataset and the replay buffer.
         example_transition = {k: v[0] for k, v in train_dataset.items()}
@@ -78,11 +87,11 @@ def main(_):
     else:
         # Use the training dataset as the replay buffer.
         train_dataset = ReplayBuffer.create_from_initial_dataset(
-            dict(train_dataset), size=max(FLAGS.buffer_size, train_dataset.size + 1)
+            dict(offline_train_dataset), size=max(FLAGS.buffer_size, offline_train_dataset.size + 1)
         )
         replay_buffer = train_dataset
     # Set p_aug and frame_stack.
-    for dataset in [train_dataset, val_dataset, replay_buffer]:
+    for dataset in [offline_train_dataset, train_dataset, val_dataset, replay_buffer]:
         if dataset is not None:
             dataset.p_aug = FLAGS.p_aug
             dataset.frame_stack = FLAGS.frame_stack
@@ -107,8 +116,32 @@ def main(_):
     # Train agent.
     train_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'train.csv'))
     eval_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'eval.csv'))
+    diag_logger = None
+    diag_buffer = None
+    if FLAGS.diag_interval > 0:
+        diag_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'diagnostic.csv'))
+        diag_buffer = setup_diag_buffer(
+            offline_train_dataset,
+            env,
+            n=FLAGS.diag_num_samples,
+            seed=FLAGS.diag_seed,
+        )
     first_time = time.time()
     last_time = time.time()
+
+    if diag_buffer is not None:
+        diag_info = compute_diagnostic_metrics(
+            agent,
+            diag_buffer,
+            step=0,
+            n_perturb=FLAGS.diag_n_perturb,
+            sigma=FLAGS.diag_sigma,
+            rank_interval=FLAGS.diag_rank_interval,
+            dropout_samples=FLAGS.diag_dropout_samples,
+        )
+        print(format_diagnostic_summary(0, diag_info), flush=True)
+        wandb.log({f'diagnostic/{k}': v for k, v in diag_info.items()}, step=0)
+        diag_logger.log(diag_info, step=0)
 
     step = 0
     done = True
@@ -188,6 +221,20 @@ def main(_):
             wandb.log(train_metrics, step=i)
             train_logger.log(train_metrics, step=i)
 
+        if diag_buffer is not None and i % FLAGS.diag_interval == 0:
+            diag_info = compute_diagnostic_metrics(
+                agent,
+                diag_buffer,
+                step=i,
+                n_perturb=FLAGS.diag_n_perturb,
+                sigma=FLAGS.diag_sigma,
+                rank_interval=FLAGS.diag_rank_interval,
+                dropout_samples=FLAGS.diag_dropout_samples,
+            )
+            print(format_diagnostic_summary(i, diag_info), flush=True)
+            wandb.log({f'diagnostic/{k}': v for k, v in diag_info.items()}, step=i)
+            diag_logger.log(diag_info, step=i)
+
         # Evaluate agent.
         if FLAGS.eval_interval != 0 and (i == 1 or i % FLAGS.eval_interval == 0):
             renders = []
@@ -217,6 +264,8 @@ def main(_):
 
     train_logger.close()
     eval_logger.close()
+    if diag_logger is not None:
+        diag_logger.close()
 
 
 if __name__ == '__main__':
